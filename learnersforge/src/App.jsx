@@ -64,6 +64,25 @@ const printSheet = (name) => {
   window.print();
 };
 
+// Render a report-sheet DOM node to a one-page A4 PDF and download it as a file
+// (a real download, not the browser print dialog — important on phones). jsPDF and
+// html2canvas are imported on demand so they never weigh down the initial bundle.
+const downloadSheetPDF = async (el, filename) => {
+  if (!el) throw new Error("Nothing to export yet.");
+  const [{ default: html2canvas }, jspdf] = await Promise.all([import("html2canvas"), import("jspdf")]);
+  const JsPDF = jspdf.jsPDF || jspdf.default;
+  const canvas = await html2canvas(el, { scale: 2, useCORS: true, backgroundColor: "#ffffff", logging: false });
+  const img = canvas.toDataURL("image/jpeg", 0.95);
+  const pdf = new JsPDF({ unit: "mm", format: "a4", orientation: "portrait" });
+  const pw = pdf.internal.pageSize.getWidth(), ph = pdf.internal.pageSize.getHeight();
+  // Fit the whole sheet onto one page, preserving aspect ratio (never clipped).
+  const ratio = Math.min(pw / canvas.width, ph / canvas.height);
+  const w = canvas.width * ratio, h = canvas.height * ratio;
+  pdf.addImage(img, "JPEG", (pw - w) / 2, 0, w, h, undefined, "FAST");
+  const name = (filename || "Report Card").replace(/[\\/:*?"<>|]+/g, " ").trim() || "Report Card";
+  pdf.save(name.toLowerCase().endsWith(".pdf") ? name : name + ".pdf");
+};
+
 const C = {
   navy:"#0D1B2A", navyMid:"#1A2E45", navyLight:"#243B55",
   accent:"#2ECC9A", accentDark:"#1FAF82", accentLight:"#E8FBF4",
@@ -9626,7 +9645,16 @@ const PortalReportCard = ({ user, school }) => {
   // (Re)load when the student arrives, or when a parent picks a different child.
   useEffect(() => { if (!isParent || childId) load(0); /* eslint-disable-next-line */ }, [isParent, childId]);
 
-  const download = () => printSheet(card?.student?.name ? `${card.student.name} - Report Card` : "Report Card");
+  const sheetRef = useRef(null);
+  const [dl, setDl] = useState(false);
+  const fileName = card?.student?.name ? `${card.student.name} - Report Card` : "Report Card";
+  const download = async () => {
+    const el = sheetRef.current?.querySelector(".report-sheet") || sheetRef.current;
+    setDl(true); setError("");
+    try { await downloadSheetPDF(el, fileName); }
+    catch (e) { setError(e?.message || "Could not generate the PDF. You can still use Print → Save as PDF."); }
+    finally { setDl(false); }
+  };
 
   return (
     <div>
@@ -9641,7 +9669,8 @@ const PortalReportCard = ({ user, school }) => {
             options={terms.map(t => ({ value:String(t.id), label:`${t.name}${t.year ? ` (${t.year})` : ""}` }))}
             style={{ minWidth:200 }}/>
         )}
-        {card && <Btn variant="primary" onClick={download}>⬇ Download / Print</Btn>}
+        {card && <Btn variant="primary" disabled={dl} onClick={download}>{dl ? "Preparing…" : "⬇ Download PDF"}</Btn>}
+        {card && <Btn variant="secondary" onClick={() => printSheet(fileName)}>🖨 Print</Btn>}
       </div>
 
       {loading ? (
@@ -9652,10 +9681,10 @@ const PortalReportCard = ({ user, school }) => {
         <Card style={{ textAlign:"center", padding:"48px 16px" }}><div style={{ fontSize:34, marginBottom:10 }}>🧾</div><div style={{ fontSize:15, fontWeight:700, marginBottom:6 }}>No report card yet</div><div style={{ fontSize:13, color:C.textMid }}>The report card will appear here once results are released for a term.</div></Card>
       ) : (
         <>
-          <div className="no-print" style={{ fontSize:11, color:C.textMuted, marginBottom:6, textAlign:"center" }}>Swipe the card sideways to see every column, or tap Download / Print for the full copy.</div>
+          <div className="no-print" style={{ fontSize:11, color:C.textMuted, marginBottom:6, textAlign:"center" }}>Swipe the card sideways to see every column, or tap Download PDF for the full copy.</div>
           {/* Horizontal scroll so the full-width A4 sheet never overflows the phone
-              screen; printing uses the sheet's own print layout, unaffected. */}
-          <div style={{ overflowX:"auto", WebkitOverflowScrolling:"touch", maxWidth:"100%", paddingBottom:4 }}>
+              screen; the PDF/print use the sheet's own layout, unaffected. */}
+          <div ref={sheetRef} style={{ overflowX:"auto", WebkitOverflowScrolling:"touch", maxWidth:"100%", paddingBottom:4 }}>
             <ReportSheet rc={card}/>
           </div>
         </>
