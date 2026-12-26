@@ -1859,12 +1859,92 @@ class TimetableController {
         $slots  = $b['slots']   ?? [];
         $classId= (int)($b['class_id']??0);
         $termId = (int)($b['term_id']??2);
+        if (!Perm::canManageClass($user, $classId))
+            respond(null, 403, 'Only an administrator or this class\'s class teacher can edit the timetable.');
         DB::run('DELETE FROM timetable_slots WHERE class_id=? AND term_id=?',[$classId,$termId]);
         foreach ($slots as $s) {
             DB::exec('INSERT INTO timetable_slots (class_id,subject_id,teacher_id,day,period,start_time,end_time,term_id) VALUES (?,?,?,?,?,?,?,?)',
                 [$classId,(int)$s['subject_id'],$s['teacher_id']??null,$s['day'],(int)$s['period'],$s['start_time'],$s['end_time'],$termId]);
         }
         respond(['saved'=>count($slots)]);
+    }
+}
+
+// ─── LessonNotesController ────────────────────────────────────────────────────
+// Lesson / study notes a teacher (or admin) shares with a class, optionally tied
+// to a subject. Teachers manage notes only for classes they teach; admins manage
+// all. Students read published notes for their own class via
+// StudentPortalController::myNotes. Every read degrades to [] if the table is
+// absent (migration 026 not yet run on that school's DB), so the UI never 500s.
+class LessonNotesController {
+    public static function index(array $user): void {
+        $sid = (int)$user['school_id'];
+        $where = 'ln.school_id=? AND ln.deleted_at IS NULL'; $p = [$sid];
+        if ($cid = (int)($_GET['class_id']   ?? 0)) { $where .= ' AND ln.class_id=?';   $p[] = $cid; }
+        if ($sub = (int)($_GET['subject_id'] ?? 0)) { $where .= ' AND ln.subject_id=?'; $p[] = $sub; }
+        if (!Perm::isAdmin($user)) {
+            $ids = Perm::teacherClassIds($user);
+            if (!$ids) respond([]);
+            $where .= ' AND ln.class_id IN (' . implode(',', array_fill(0, count($ids), '?')) . ')';
+            $p = array_merge($p, $ids);
+        }
+        try {
+            respond(DB::query(
+                'SELECT ln.id, ln.class_id, ln.subject_id, ln.title, ln.body, ln.file_url,
+                        ln.is_published, ln.created_at, ln.updated_at,
+                        c.name AS class_name, sub.name AS subject_name,
+                        CONCAT(u.first_name," ",u.last_name) AS teacher
+                 FROM lesson_notes ln
+                 JOIN classes c ON c.id=ln.class_id
+                 LEFT JOIN subjects sub ON sub.id=ln.subject_id
+                 LEFT JOIN users u ON u.id=ln.teacher_id
+                 WHERE ' . $where . '
+                 ORDER BY ln.created_at DESC', $p));
+        } catch (\Throwable $e) { respond([]); }
+    }
+
+    public static function store(array $user): void {
+        $b = body();
+        $classId = (int)($b['class_id'] ?? 0);
+        $title   = trim((string)($b['title'] ?? ''));
+        if (!$classId || $title === '') respond(null, 422, 'Class and title are required.');
+        if (!Perm::isAdmin($user) && !in_array($classId, Perm::teacherClassIds($user), true))
+            respond(null, 403, 'You can only post notes for classes you teach.');
+        DB::exec(
+            'INSERT INTO lesson_notes (school_id, class_id, subject_id, teacher_id, title, body, file_url, is_published)
+             VALUES (?,?,?,?,?,?,?,?)',
+            [(int)$user['school_id'], $classId,
+             ($b['subject_id'] ?? null) ?: null, (int)$user['id'],
+             $title, ($b['body'] ?? '') !== '' ? $b['body'] : null,
+             ($b['file_url'] ?? '') !== '' ? $b['file_url'] : null,
+             isset($b['is_published']) ? (int)!!$b['is_published'] : 1]);
+        respond(['created' => true], 201, 'Note added');
+    }
+
+    public static function update(array $user, int $id): void {
+        $note = DB::one('SELECT class_id FROM lesson_notes WHERE id=? AND school_id=? AND deleted_at IS NULL', [$id, (int)$user['school_id']]);
+        if (!$note) respond(null, 404, 'Note not found.');
+        if (!Perm::isAdmin($user) && !in_array((int)$note['class_id'], Perm::teacherClassIds($user), true))
+            respond(null, 403, 'You can only edit notes for classes you teach.');
+        $b = body(); $fields = []; $vals = [];
+        foreach (['class_id', 'subject_id', 'title', 'body', 'file_url', 'is_published'] as $f) {
+            if (!array_key_exists($f, $b)) continue;
+            $v = $b[$f];
+            if (in_array($f, ['subject_id', 'body', 'file_url'], true)) $v = ($v === '' ? null : $v);
+            if ($f === 'is_published') $v = (int)!!$v;
+            $fields[] = "`$f`=?"; $vals[] = $v;
+        }
+        if ($fields) { $vals[] = $id; DB::run('UPDATE lesson_notes SET ' . implode(',', $fields) . ' WHERE id=?', $vals); }
+        respond(['updated' => true], 200, 'Note updated');
+    }
+
+    public static function destroy(array $user, int $id): void {
+        $note = DB::one('SELECT class_id FROM lesson_notes WHERE id=? AND school_id=? AND deleted_at IS NULL', [$id, (int)$user['school_id']]);
+        if (!$note) respond(null, 404, 'Note not found.');
+        if (!Perm::isAdmin($user) && !in_array((int)$note['class_id'], Perm::teacherClassIds($user), true))
+            respond(null, 403, 'You can only delete notes for classes you teach.');
+        DB::run('UPDATE lesson_notes SET deleted_at=NOW() WHERE id=?', [$id]);
+        respond(['deleted' => true], 200, 'Note deleted');
     }
 }
 
@@ -3566,6 +3646,23 @@ class StudentPortalController {
                AND (audience="all_guardians" OR (audience="class_guardians" AND class_id=?))
              ORDER BY event_date ASC LIMIT 20', [(int)$user['school_id'], $s['class_id']]);
         respond(['notifications' => $notifications, 'events' => $events]);
+    }
+
+    // Published lesson / study notes for the student's class (newest first).
+    // Degrades to [] if migration 026 has not been run on this school's DB.
+    public static function myNotes(array $user): void {
+        $s = self::me($user);
+        try {
+            respond(DB::query(
+                'SELECT ln.id, ln.title, ln.body, ln.file_url, ln.created_at,
+                        sub.name AS subject_name,
+                        CONCAT(u.first_name," ",u.last_name) AS teacher
+                 FROM lesson_notes ln
+                 LEFT JOIN subjects sub ON sub.id=ln.subject_id
+                 LEFT JOIN users u ON u.id=ln.teacher_id
+                 WHERE ln.class_id=? AND ln.is_published=1 AND ln.deleted_at IS NULL
+                 ORDER BY ln.created_at DESC', [$s['class_id']]));
+        } catch (\Throwable $e) { respond([]); }
     }
 
     // Mark one of the student's own notifications as read.

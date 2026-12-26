@@ -143,6 +143,12 @@ export const getTimetable  = (class_id, term_id = 2) =>
 export const saveTimetable = (class_id, term_id, slots) =>
   api.post('/timetable', { class_id, term_id, slots });
 
+// ── Lesson notes (teacher/admin author; students read via /my/notes) ────────────
+export const getLessonNotes   = (params = {}) => api.get('/lesson-notes', { params });
+export const createLessonNote = data => api.post('/lesson-notes', data);
+export const updateLessonNote = (id, data) => api.put(`/lesson-notes/${id}`, data);
+export const deleteLessonNote = id => api.delete(`/lesson-notes/${id}`);
+
 // ── Exams ─────────────────────────────────────────────────────────────────────
 export const getExams    = () => api.get('/exams');
 export const getExam     = id => api.get(`/exams/${id}`);
@@ -169,6 +175,9 @@ export const getMyReportCard  = term_id => api.get('/my/report-card', term_id ? 
 export const getParentChildren = () => api.get('/parent/children');
 export const getChildReportCard = (student_id, term_id) =>
   api.get(`/parent/children/${student_id}/report-card`, term_id ? { params: { term_id } } : undefined);
+// Student portal: weekly class timetable + published lesson notes.
+export const getMyTimetable   = () => api.get('/my/timetable');
+export const getMyNotes       = () => api.get('/my/notes');
 // Student portal profile (also usable by parents for password change).
 export const getMyProfile     = () => api.get('/my/profile');
 export const updateMyProfile  = data => api.put('/my/profile', data);

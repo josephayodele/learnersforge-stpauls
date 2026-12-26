@@ -16,6 +16,9 @@ import { getStudents, getDashboard, getReportCard, emailReportCards, getBroadshe
          getMyExams, getMyExam, submitMyExam, getMyResults, getMyResultDetail, getPublicSchoolInfo,
          getMyReportCard, getParentChildren, getChildReportCard,
          getMyProfile, updateMyProfile, changeMyPassword,
+         getMyTimetable, getMyNotes,
+         getTimetable, saveTimetable,
+         getLessonNotes, createLessonNote, updateLessonNote, deleteLessonNote,
          getParentLinks, createParentLink, deleteParentLink,
          getRoutes, createRoute, updateRoute, deleteRoute, getTransportAssignments, assignTransport, unassignTransport, recordTransportFee,
          getStaffAttendance, saveStaffAttendance as apiSaveStaffAttendance, getLeave, requestLeave, decideLeave, getHrPayroll, savePayroll, markPayrollPaid,
@@ -268,6 +271,7 @@ const NAV=[
   {id:"attendance",label:"Attendance",        icon:"✅",group:"academic"},
   {id:"grades",    label:"Grades",            icon:"📊",group:"academic"},
   {id:"timetable", label:"Timetable",         icon:"📅",group:"academic"},
+  {id:"lesson-notes",label:"Lesson Notes",    icon:"📓",group:"academic"},
   {id:"cbt",       label:"CBT Exams",         icon:"💻",group:"exams"},
   {id:"cbt-create",label:"Create Exam",       icon:"✏️",group:"exams"},
   {id:"cbt-take",  label:"Take Exam",         icon:"📝",group:"exams"},
@@ -1591,6 +1595,7 @@ const Attendance = () => {
   const [method,  setMethod]  = useState("manual");
   const [modal,   setModal]   = useState(null);
   const [classes, setClasses] = useState([]);
+  const [myAssign, setMyAssign] = useState(null);   // teacher scope (null until loaded)
   const [terms,   setTerms]   = useState([]);
   const [classId, setClassId] = useState("");
   const [termId,  setTermId]  = useState("");
@@ -1603,9 +1608,20 @@ const Attendance = () => {
   const flash = m => { setToast(m); setTimeout(() => setToast(""), 2600); };
 
   useEffect(() => {
+    getMyAssignments().then(r => setMyAssign(r?.data ?? r ?? null)).catch(() => {});
     getClasses().then(r => { const l = arrOf(r); setClasses(l); if (l[0]) setClassId(String(l[0].id)); }).catch(() => {});
     getTerms().then(r => { const l = arrOf(r); setTerms(l); if (l.length) setTermId(String((l.find(t=>Number(t.is_current)===1)||l[l.length-1]).id)); }).catch(() => {});
   }, []);
+
+  // A non-admin teacher only takes attendance for classes they're assigned to.
+  const notAdmin = !!myAssign && !myAssign.is_admin;
+  const allowedClassIds = notAdmin ? new Set((myAssign.class_ids || []).map(Number)) : null;
+  const scopedClasses = allowedClassIds ? classes.filter(c => allowedClassIds.has(Number(c.id))) : classes;
+  useEffect(() => {
+    if (!notAdmin || !scopedClasses.length) return;
+    if (!scopedClasses.some(c => String(c.id) === String(classId))) setClassId(String(scopedClasses[0].id));
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [myAssign, classes]);
 
   // Load roster + any attendance already saved for this class/date/term.
   useEffect(() => {
@@ -1667,7 +1683,7 @@ const Attendance = () => {
                 boxShadow:method===v?"0 1px 4px rgba(0,0,0,.08)":"none", transition:"all .15s" }}>{l}</button>
           ))}
         </div>
-        <Sel label="Class" value={classId} onChange={setClassId} options={classes.map(c => ({ value:String(c.id), label:c.name }))} style={{ width:150 }}/>
+        <Sel label="Class" value={classId} onChange={setClassId} options={scopedClasses.map(c => ({ value:String(c.id), label:c.name }))} style={{ width:150 }}/>
         <Sel label="Term"  value={termId}  onChange={setTermId}  options={terms.map(t => ({ value:String(t.id), label:t.year_name?`${t.name} · ${t.year_name}`:t.name }))} style={{ width:170 }}/>
         <div style={{ display:"flex", flexDirection:"column", gap:4 }}>
           <label style={{ fontSize:11, fontWeight:700, color:C.textMid, letterSpacing:".4px", textTransform:"uppercase" }}>Date</label>
@@ -2336,7 +2352,7 @@ const REMARK_TYPES = [
 const ADMIN_ROLES = ["super_admin", "school_admin"];
 // Pages a non-admin staff member (teacher) may reach. Everything else — Dashboard,
 // Staff, Fees, HR, Settings, Analytics, etc. — is admin-only.
-const TEACHER_PAGES = new Set(["students","attendance","grades","timetable","cbt","cbt-create","cbt-take","cbt-results","ai-tools"]);
+const TEACHER_PAGES = new Set(["students","attendance","grades","timetable","lesson-notes","cbt","cbt-create","cbt-take","cbt-results","ai-tools"]);
 const TEACHER_HOME = "students";
 // An accountant/bursar manages money, not classes: Fees & Finance is their home,
 // plus the dashboard, student lookup (fee status) and messaging (fee reminders).
@@ -3464,83 +3480,164 @@ const Grades = () => {
 // ═══════════════════════════════════════════════════════════════════════════════
 // TIMETABLE  — editable period intervals, inline cell editing
 // ═══════════════════════════════════════════════════════════════════════════════
-const DEFAULT_PERIODS = [
-  "7:30 – 8:10","8:10 – 8:50","8:50 – 9:30","9:30 – 10:10",
-  "10:10 – 10:30 (Break)","10:30 – 11:10","11:10 – 11:50",
-  "11:50 – 12:30","12:30 – 1:10 (Lunch)","1:10 – 1:50","1:50 – 2:30",
+// Fixed period scaffold for class timetables. Times are 24h "HH:MM". Break rows
+// are display-only and never stored (timetable_slots.subject_id is NOT NULL);
+// each teaching cell becomes one slot whose `period` = this row's index, so saved
+// data overlays back onto the template exactly on reload.
+const PERIOD_TEMPLATE = [
+  { start:"07:30", end:"08:10" }, { start:"08:10", end:"08:50" },
+  { start:"08:50", end:"09:30" }, { start:"09:30", end:"10:10" },
+  { start:"10:10", end:"10:30", brk:"Break" },
+  { start:"10:30", end:"11:10" }, { start:"11:10", end:"11:50" },
+  { start:"11:50", end:"12:30" }, { start:"12:30", end:"13:10", brk:"Lunch" },
+  { start:"13:10", end:"13:50" }, { start:"13:50", end:"14:30" },
 ];
 const SUBJ_COLORS = {
   Mathematics:"#3B82F622", "English Language":"#2ECC9A22", Biology:"#F59E0B22",
   Physics:"#8B5CF622", Chemistry:"#EF444422", History:"#6EE7B722",
   Geography:"#14B8A622", "Agricultural Science":"#F9731622", "Civic Education":"#D1D5DB",
-  "Computer Studies":"#3B82F611", Break:"#F3F4F6", Lunch:"#F3F4F6",
-  Assembly:"#F8FAFC", "Free Period":"#F8FAFC",
+  "Computer Studies":"#3B82F611",
 };
-const ALL_SUBJECTS = [...SUBJECTS, "Break","Lunch","Assembly","Free Period"];
-const FILL = {
-  0:["Mathematics","English Language","Biology","Physics","Chemistry","History","Break","Geography","Lunch","Computer Studies","Civic Education"],
-  1:["English Language","Mathematics","Physics","Chemistry","Biology","Break","History","Mathematics","Lunch","Geography","Agricultural Science"],
-  2:["Biology","Physics","English Language","History","Break","Mathematics","Chemistry","Civic Education","Lunch","Computer Studies","Geography"],
-  3:["Chemistry","Geography","Mathematics","Break","English Language","Biology","Physics","History","Lunch","Agricultural Science","Computer Studies"],
-  4:["History","Chemistry","Break","Geography","Mathematics","Physics","English Language","Biology","Lunch","Civic Education","Agricultural Science"],
+// "07:30" -> "7:30a" · "13:10" -> "1:10p"
+const fmtTime = t => {
+  if (!t) return "";
+  const [h, m = "00"] = String(t).split(":");
+  const hh = parseInt(h, 10); if (Number.isNaN(hh)) return String(t);
+  return `${((hh + 11) % 12) + 1}:${m}${hh < 12 ? "a" : "p"}`;
 };
+// A soft tint for a subject chip, keyed by subject name.
+const subjTint = name => SUBJ_COLORS[name] || "#2ECC9A14";
 
+// Real class timetable, backed by timetable_slots. Admins edit any class; a class
+// teacher edits their own class; everyone else (subject teachers) views read-only.
+// Students see their own via the portal (/my/timetable). Scoped by teacher class.
 const Timetable = () => {
-  const [periods, setPeriods] = useState(DEFAULT_PERIODS.map((p,i) => ({ id:i, label:p })));
-  const [editPeriodModal, setEditPeriodModal] = useState(false);
-  const [grid, setGrid] = useState(() => {
-    const g = {};
-    DAYS.forEach((d,di) => DEFAULT_PERIODS.forEach((_,pi) => { g[`${di}-${pi}`] = FILL[di]?.[pi] || "Mathematics"; }));
-    return g;
-  });
+  const [classes,  setClasses]  = useState([]);
+  const [terms,    setTerms]    = useState([]);
+  const [subjects, setSubjects] = useState([]);   // subjects of the selected class
+  const [myAssign, setMyAssign] = useState(null);
+  const [classId,  setClassId]  = useState("");
+  const [termId,   setTermId]   = useState("");
+  const [grid,     setGrid]     = useState({});   // "dayIndex-periodIndex" -> subject_id (string)
+  const [loading,  setLoading]  = useState(false);
+  const [saving,   setSaving]   = useState(false);
+  const [toast,    setToast]    = useState("");
+  const flash = m => { setToast(m); setTimeout(() => setToast(""), 2600); };
 
-  const isBreak = label => /break|lunch|assembly/i.test(label);
+  useEffect(() => {
+    getMyAssignments().then(r => setMyAssign(r?.data ?? r ?? null)).catch(() => {});
+    getClasses().then(r => { const l = arrOf(r); setClasses(l); if (l[0]) setClassId(String(l[0].id)); }).catch(() => {});
+    getTerms().then(r => { const l = arrOf(r); setTerms(l); if (l.length) setTermId(String((l.find(t=>Number(t.is_current)===1)||l[l.length-1]).id)); }).catch(() => {});
+  }, []);
+
+  const isAdmin = !myAssign || !!myAssign.is_admin;
+  const allowedClassIds = !isAdmin ? new Set((myAssign.class_ids || []).map(Number)) : null;
+  const scopedClasses = allowedClassIds ? classes.filter(c => allowedClassIds.has(Number(c.id))) : classes;
+  const canEdit = isAdmin || (myAssign?.class_teacher_of || []).map(Number).includes(Number(classId));
+
+  // Keep a non-admin teacher on one of their own classes.
+  useEffect(() => {
+    if (isAdmin || !scopedClasses.length) return;
+    if (!scopedClasses.some(c => String(c.id) === String(classId))) setClassId(String(scopedClasses[0].id));
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [myAssign, classes]);
+
+  // Subjects mapped to the selected class (fall back to all subjects if none mapped).
+  useEffect(() => {
+    if (!classId) { setSubjects([]); return; }
+    let cancelled = false;
+    getClassSubjects(classId)
+      .then(r => { const l = arrOf(r); return l.length ? l : getSubjects().then(arrOf); })
+      .then(l => { if (!cancelled) setSubjects(l.map(s => ({ id:s.id, name:s.name }))); })
+      .catch(() => { if (!cancelled) setSubjects([]); });
+    return () => { cancelled = true; };
+  }, [classId]);
+
+  // Load saved slots for class + term; overlay onto the period template.
+  useEffect(() => {
+    if (!classId || !termId) return;
+    let cancelled = false;
+    setLoading(true);
+    getTimetable(classId, termId).then(r => {
+      if (cancelled) return;
+      const g = {};
+      arrOf(r).forEach(sl => { const di = DAYS.indexOf(sl.day); if (di >= 0) g[`${di}-${sl.period}`] = String(sl.subject_id); });
+      setGrid(g);
+    }).catch(() => { if (!cancelled) setGrid({}); }).finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
+  }, [classId, termId]);
+
+  const subjName = id => subjects.find(s => String(s.id) === String(id))?.name || "";
+  const setCell  = (di, pi, v) => setGrid(g => { const n = { ...g }; if (v) n[`${di}-${pi}`] = v; else delete n[`${di}-${pi}`]; return n; });
+
+  const save = async () => {
+    const slots = [];
+    PERIOD_TEMPLATE.forEach((p, pi) => {
+      if (p.brk) return;
+      DAYS.forEach((d, di) => {
+        const sid = grid[`${di}-${pi}`];
+        if (sid) slots.push({ subject_id: Number(sid), teacher_id: null, day: d, period: pi, start_time: p.start, end_time: p.end });
+      });
+    });
+    setSaving(true);
+    try { const res = await saveTimetable(Number(classId), Number(termId), slots); flash(`Timetable saved (${res?.data?.saved ?? slots.length} periods).`); }
+    catch (e) { flash(e?.data?.message || e?.message || "Could not save the timetable."); }
+    finally { setSaving(false); }
+  };
 
   return (
     <div className="fi">
-      <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:16, gap:10, flexWrap:"wrap" }}>
-        <div style={{ display:"flex", gap:9, alignItems:"center" }}>
-          <Sel label="" value="JSS 3A"    onChange={() => {}} options={CLASSES.map(c=>({value:c,label:c}))} style={{ width:150 }}/>
-          <Sel label="" value="2nd Term"  onChange={() => {}} options={["1st Term","2nd Term","3rd Term"].map(t=>({value:t,label:t}))} style={{ width:140 }}/>
+      <div style={{ display:"flex", justifyContent:"space-between", alignItems:"flex-end", marginBottom:16, gap:10, flexWrap:"wrap" }}>
+        <div style={{ display:"flex", gap:9, alignItems:"flex-end" }}>
+          <Sel label="Class" value={classId} onChange={setClassId} options={scopedClasses.map(c=>({value:String(c.id),label:c.name}))} style={{ width:160 }}/>
+          <Sel label="Term"  value={termId}  onChange={setTermId}  options={terms.map(t=>({value:String(t.id),label:t.year_name?`${t.name} · ${t.year_name}`:t.name}))} style={{ width:180 }}/>
         </div>
-        <div style={{ display:"flex", gap:9 }}>
-          <Btn variant="secondary" size="sm" onClick={() => setEditPeriodModal(true)}>⏱ Edit Periods</Btn>
-          <Btn variant="secondary" size="sm">📥 Export PDF</Btn>
-          <Btn variant="primary"   size="sm">💾 Save Timetable</Btn>
-        </div>
+        {canEdit && <Btn variant="primary" size="sm" disabled={saving || !classId} onClick={save}>{saving?"Saving…":"💾 Save Timetable"}</Btn>}
       </div>
 
+      {!canEdit && classId && (
+        <div style={{ fontSize:12, color:C.textMid, background:C.accentLight, border:`1px solid ${C.accent}33`, borderRadius:9, padding:"8px 12px", marginBottom:12 }}>
+          👁 Read-only — timetables are set by an administrator or the class teacher.
+        </div>
+      )}
+
       <Card style={{ padding:0, overflowX:"auto" }}>
-        <table style={{ width:"100%", borderCollapse:"collapse", minWidth:700 }}>
+        <table style={{ width:"100%", borderCollapse:"collapse", minWidth:720 }}>
           <thead>
             <tr style={{ background:C.navy }}>
-              <th style={{ padding:"10px 12px", color:"#C8D8E8", fontSize:10, fontWeight:700, textTransform:"uppercase", width:140 }}>Period / Time</th>
+              <th style={{ padding:"10px 12px", color:"#C8D8E8", fontSize:10, fontWeight:700, textTransform:"uppercase", width:120, textAlign:"left" }}>Time</th>
               {DAYS.map(d => <th key={d} style={{ padding:"10px 12px", color:"#C8D8E8", fontSize:12, fontWeight:600 }}>{d}</th>)}
             </tr>
           </thead>
           <tbody>
-            {periods.map((p, pi) => {
-              const brk = isBreak(p.label);
+            {loading ? (
+              <tr><td colSpan={DAYS.length+1} style={{ padding:"40px", textAlign:"center", fontSize:12, color:C.textMuted }}>Loading timetable…</td></tr>
+            ) : !classId ? (
+              <tr><td colSpan={DAYS.length+1} style={{ padding:"40px", textAlign:"center", fontSize:12, color:C.textMuted }}>Select a class to view its timetable.</td></tr>
+            ) : PERIOD_TEMPLATE.map((p, pi) => {
+              const brk = !!p.brk;
               return (
-                <tr key={p.id} style={{ borderBottom:`1px solid ${C.border}`, background:brk?"#F8FAFC":"transparent" }}>
-                  <td style={{ padding:"7px 11px" }}>
-                    <div style={{ fontSize:10, fontWeight:700, color:C.textMid, lineHeight:1.4 }}>{p.label}</div>
+                <tr key={pi} style={{ borderBottom:`1px solid ${C.border}`, background:brk?"#F8FAFC":"transparent" }}>
+                  <td style={{ padding:"7px 11px", whiteSpace:"nowrap" }}>
+                    <div style={{ fontSize:10.5, fontWeight:700, color:C.textMid }}>{fmtTime(p.start)}–{fmtTime(p.end)}</div>
                   </td>
-                  {DAYS.map((d, di) => {
-                    const key  = `${di}-${pi}`;
-                    const subj = grid[key] || "";
-                    const isBreakCell = /break|lunch|assembly|free/i.test(subj);
+                  {brk ? (
+                    <td colSpan={DAYS.length} style={{ padding:"6px 10px", textAlign:"center", fontSize:11, color:C.textMid, fontStyle:"italic" }}>{p.brk}</td>
+                  ) : DAYS.map((d, di) => {
+                    const sid  = grid[`${di}-${pi}`] || "";
+                    const name = subjName(sid);
                     return (
                       <td key={d} style={{ padding:"4px 5px" }}>
-                        {isBreakCell ? (
-                          <div style={{ padding:"7px 8px", borderRadius:7, background:"#F3F4F6", textAlign:"center", fontSize:11, color:C.textMid, fontStyle:"italic" }}>{subj}</div>
-                        ) : (
-                          <select value={subj} onChange={e => setGrid(g => ({ ...g, [key]:e.target.value }))}
+                        {canEdit ? (
+                          <select value={sid} onChange={e => setCell(di, pi, e.target.value)}
                             style={{ width:"100%", padding:"6px 5px", borderRadius:7, border:"1.5px solid transparent", fontSize:11, fontWeight:600,
-                              outline:"none", cursor:"pointer", color:C.text, background:SUBJ_COLORS[subj]||"#F8FAFC", transition:"border .15s" }}
+                              outline:"none", cursor:"pointer", color:C.text, background:name?subjTint(name):"#F8FAFC", transition:"border .15s" }}
                             onFocus={e=>e.target.style.borderColor=C.accent} onBlur={e=>e.target.style.borderColor="transparent"}>
-                            {ALL_SUBJECTS.map(s => <option key={s} value={s} style={{ color:C.text, background:C.surface }}>{s}</option>)}
+                            <option value="">—</option>
+                            {subjects.map(s => <option key={s.id} value={String(s.id)} style={{ color:C.text, background:C.surface }}>{s.name}</option>)}
                           </select>
+                        ) : (
+                          <div style={{ padding:"7px 8px", borderRadius:7, textAlign:"center", fontSize:11, fontWeight:600, color:name?C.text:C.textMuted, background:name?subjTint(name):"transparent" }}>{name || "—"}</div>
                         )}
                       </td>
                     );
@@ -3551,33 +3648,154 @@ const Timetable = () => {
           </tbody>
         </table>
       </Card>
-
-      {/* Period editor modal */}
-      {editPeriodModal && (
-        <Modal title="⏱ Edit Time Periods" onClose={() => setEditPeriodModal(false)} width={480}>
-          <p style={{ fontSize:12, color:C.textMid, marginBottom:14 }}>Edit, add or remove periods. Mark break/lunch periods by including those words in the label.</p>
-          <div style={{ display:"flex", flexDirection:"column", gap:8, marginBottom:14 }}>
-            {periods.map((p, i) => (
-              <div key={p.id} style={{ display:"flex", gap:8, alignItems:"center" }}>
-                <span style={{ fontSize:12, color:C.textMuted, minWidth:20, textAlign:"right" }}>{i+1}.</span>
-                <input value={p.label} onChange={e => setPeriods(ps => ps.map((x,j) => j===i ? {...x,label:e.target.value} : x))}
-                  style={{ flex:1, padding:"7px 10px", borderRadius:8, border:`1px solid ${C.border}`, fontSize:12, outline:"none" }}
-                  onFocus={e=>e.target.style.borderColor=C.accent} onBlur={e=>e.target.style.borderColor=C.border}/>
-                <Btn size="sm" variant="ghost" onClick={() => setPeriods(ps => ps.filter((_,j) => j!==i))}>🗑</Btn>
-              </div>
-            ))}
-          </div>
-          <Btn size="sm" variant="secondary" onClick={() => setPeriods(p => [...p, { id:Date.now(), label:"New Period" }])}>+ Add Period</Btn>
-          <div style={{ display:"flex", gap:9, justifyContent:"flex-end", marginTop:16 }}>
-            <Btn variant="secondary" onClick={() => setEditPeriodModal(false)}>Cancel</Btn>
-            <Btn variant="primary"   onClick={() => setEditPeriodModal(false)}>💾 Save Periods</Btn>
-          </div>
-        </Modal>
-      )}
+      {toast && <div style={{ position:"fixed", bottom:26, right:26, zIndex:2000, background:C.navy, color:"#fff", padding:"11px 18px", borderRadius:11, fontSize:12, fontWeight:600 }}>{toast}</div>}
     </div>
   );
 };
 
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// LESSON NOTES  — teachers/admins publish class study notes; students read them
+// ═══════════════════════════════════════════════════════════════════════════════
+const LessonNotes = () => {
+  const [classes,  setClasses]  = useState([]);
+  const [subjects, setSubjects] = useState([]);
+  const [myAssign, setMyAssign] = useState(null);
+  const [classId,  setClassId]  = useState("");
+  const [notes,    setNotes]    = useState([]);
+  const [loading,  setLoading]  = useState(false);
+  const [modal,    setModal]    = useState(null);   // null | {} (new) | note (edit)
+  const [form,     setForm]     = useState({});
+  const [saving,   setSaving]   = useState(false);
+  const [err,      setErr]      = useState("");
+  const [toast,    setToast]    = useState("");
+  const flash = m => { setToast(m); setTimeout(() => setToast(""), 2600); };
+
+  useEffect(() => {
+    getMyAssignments().then(r => setMyAssign(r?.data ?? r ?? null)).catch(() => {});
+    getClasses().then(r => { const l = arrOf(r); setClasses(l); if (l[0]) setClassId(String(l[0].id)); }).catch(() => {});
+  }, []);
+
+  const isAdmin = !myAssign || !!myAssign.is_admin;
+  const allowedClassIds = !isAdmin ? new Set((myAssign.class_ids || []).map(Number)) : null;
+  const scopedClasses = allowedClassIds ? classes.filter(c => allowedClassIds.has(Number(c.id))) : classes;
+
+  useEffect(() => {
+    if (isAdmin || !scopedClasses.length) return;
+    if (!scopedClasses.some(c => String(c.id) === String(classId))) setClassId(String(scopedClasses[0].id));
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [myAssign, classes]);
+
+  // Subjects of the selected class (for the note's subject dropdown).
+  useEffect(() => {
+    if (!classId) { setSubjects([]); return; }
+    let cancelled = false;
+    getClassSubjects(classId)
+      .then(r => { const l = arrOf(r); return l.length ? l : getSubjects().then(arrOf); })
+      .then(l => { if (!cancelled) setSubjects(l.map(s => ({ id:s.id, name:s.name }))); })
+      .catch(() => { if (!cancelled) setSubjects([]); });
+    return () => { cancelled = true; };
+  }, [classId]);
+
+  const load = () => {
+    if (!classId) { setNotes([]); return; }
+    setLoading(true);
+    getLessonNotes({ class_id: classId }).then(r => setNotes(arrOf(r))).catch(() => setNotes([])).finally(() => setLoading(false));
+  };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(load, [classId]);
+
+  const set = k => v => setForm(f => ({ ...f, [k]: v }));
+  const openNew  = () => { setErr(""); setForm({ class_id: classId, subject_id:"", title:"", body:"", file_url:"", is_published:1 }); setModal({}); };
+  const openEdit = n => { setErr(""); setForm({ class_id:String(n.class_id), subject_id:n.subject_id?String(n.subject_id):"", title:n.title||"", body:n.body||"", file_url:n.file_url||"", is_published:n.is_published?1:0 }); setModal(n); };
+
+  const submit = async () => {
+    if (!(form.title || "").trim()) { setErr("A title is required."); return; }
+    setSaving(true); setErr("");
+    const payload = { class_id:Number(form.class_id), subject_id: form.subject_id ? Number(form.subject_id) : null,
+                      title:form.title.trim(), body:form.body, file_url:form.file_url, is_published:form.is_published?1:0 };
+    try {
+      if (modal && modal.id) await updateLessonNote(modal.id, payload);
+      else await createLessonNote(payload);
+      setModal(null); flash("Note saved."); load();
+    } catch (e) { setErr(e?.data?.message || e?.message || "Could not save the note."); }
+    finally { setSaving(false); }
+  };
+
+  const del = async n => {
+    if (!window.confirm(`Delete "${n.title}"? Students will no longer see it.`)) return;
+    try { await deleteLessonNote(n.id); setNotes(ns => ns.filter(x => x.id !== n.id)); }
+    catch (e) { window.alert(e?.data?.message || e?.message || "Could not delete the note."); }
+  };
+
+  return (
+    <div className="fi">
+      <div style={{ display:"flex", justifyContent:"space-between", alignItems:"flex-end", marginBottom:16, gap:10, flexWrap:"wrap" }}>
+        <Sel label="Class" value={classId} onChange={setClassId} options={scopedClasses.map(c=>({value:String(c.id),label:c.name}))} style={{ width:180 }}/>
+        <Btn variant="primary" size="sm" disabled={!classId} onClick={openNew}>➕ New Note</Btn>
+      </div>
+
+      <Card style={{ padding:0 }}>
+        {loading ? (
+          <div style={{ padding:"46px", textAlign:"center", fontSize:12, color:C.textMuted }}>Loading notes…</div>
+        ) : !notes.length ? (
+          <div style={{ padding:"46px 16px", textAlign:"center" }}>
+            <div style={{ fontSize:30, marginBottom:8 }}>📓</div>
+            <div style={{ fontSize:14, fontWeight:700, marginBottom:4 }}>No notes yet</div>
+            <div style={{ fontSize:12, color:C.textMid }}>Add a lesson note and it appears in the student portal for this class.</div>
+          </div>
+        ) : notes.map((n, i) => (
+          <div key={n.id} style={{ borderBottom: i<notes.length-1?`1px solid ${C.border}`:"none", padding:"13px 18px", display:"flex", gap:12, alignItems:"flex-start" }}>
+            <div style={{ flex:1, minWidth:0 }}>
+              <div style={{ display:"flex", alignItems:"center", gap:8, flexWrap:"wrap" }}>
+                <span style={{ fontSize:13.5, fontWeight:700 }}>{n.title}</span>
+                {n.subject_name && <Badge color="blue">{n.subject_name}</Badge>}
+                {!n.is_published && <Badge color="gray">Hidden</Badge>}
+              </div>
+              {n.body && <div style={{ fontSize:12, color:C.textMid, marginTop:4, whiteSpace:"pre-wrap", maxHeight:58, overflow:"hidden" }}>{n.body}</div>}
+              <div style={{ fontSize:11, color:C.textMuted, marginTop:5 }}>
+                {n.teacher || "—"} · {(n.created_at||"").slice(0,10)}{n.file_url && <> · <a href={n.file_url} target="_blank" rel="noreferrer" style={{ color:C.accentDark }}>📎 Attachment</a></>}
+              </div>
+            </div>
+            <div style={{ display:"flex", gap:6 }}>
+              <Btn size="sm" variant="secondary" onClick={() => openEdit(n)}>Edit</Btn>
+              <Btn size="sm" variant="ghost" onClick={() => del(n)}>🗑</Btn>
+            </div>
+          </div>
+        ))}
+      </Card>
+
+      {modal && (
+        <Modal title={modal.id ? "Edit Note" : "New Lesson Note"} onClose={() => setModal(null)} width={560}>
+          <div style={{ display:"grid", gap:12 }}>
+            <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10 }}>
+              <Sel label="Class" value={String(form.class_id)} onChange={set("class_id")} options={scopedClasses.map(c=>({value:String(c.id),label:c.name}))}/>
+              <Sel label="Subject (optional)" value={form.subject_id} onChange={set("subject_id")} options={[{value:"",label:"— General —"},...subjects.map(s=>({value:String(s.id),label:s.name}))]}/>
+            </div>
+            <Input label="Title" value={form.title} onChange={set("title")} placeholder="e.g. Algebra — Week 3"/>
+            <div style={{ display:"flex", flexDirection:"column", gap:4 }}>
+              <label style={{ fontSize:11, fontWeight:700, color:C.textMid, letterSpacing:".4px", textTransform:"uppercase" }}>Note</label>
+              <textarea value={form.body} onChange={e => set("body")(e.target.value)} rows={8}
+                placeholder="Write the lesson / study note here…"
+                style={{ padding:"10px 12px", borderRadius:9, border:`1px solid ${C.border}`, fontSize:13, outline:"none", resize:"vertical", fontFamily:"inherit", lineHeight:1.5 }}/>
+            </div>
+            <Input label="Attachment link (optional)" value={form.file_url} onChange={set("file_url")} placeholder="https://… (Drive, Dropbox, PDF URL)"/>
+            <label style={{ display:"flex", alignItems:"center", gap:8, fontSize:12.5, color:C.textMid, cursor:"pointer" }}>
+              <input type="checkbox" checked={!!form.is_published} onChange={e => set("is_published")(e.target.checked ? 1 : 0)}/>
+              Visible to students
+            </label>
+            {err && <div style={{ fontSize:12, color:C.coral, fontWeight:600 }}>{err}</div>}
+            <div style={{ display:"flex", gap:9, justifyContent:"flex-end" }}>
+              <Btn variant="secondary" onClick={() => setModal(null)}>Cancel</Btn>
+              <Btn variant="primary" disabled={saving} onClick={submit}>{saving ? "Saving…" : "💾 Save Note"}</Btn>
+            </div>
+          </div>
+        </Modal>
+      )}
+      {toast && <div style={{ position:"fixed", bottom:26, right:26, zIndex:2000, background:C.navy, color:"#fff", padding:"11px 18px", borderRadius:11, fontSize:12, fontWeight:600 }}>{toast}</div>}
+    </div>
+  );
+};
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // CBT EXAMS LIST
@@ -9693,6 +9911,92 @@ const PortalProfile = ({ user }) => {
   );
 };
 
+// Student's own weekly timetable (read-only), rendered against the shared period
+// template so times and break rows line up with the console view.
+const PortalTimetable = () => {
+  const [slots, setSlots] = useState([]);
+  const [loading, setLoading] = useState(true);
+  useEffect(() => { getMyTimetable().then(r => setSlots(arrOf(r))).catch(() => setSlots([])).finally(() => setLoading(false)); }, []);
+  const cell = (di, pi) => slots.find(s => DAYS.indexOf(s.day) === di && Number(s.period) === pi);
+  if (loading) return <Card style={{ textAlign:"center", color:C.textMuted, fontSize:13, padding:"44px" }}>Loading your timetable…</Card>;
+  if (!slots.length) return (
+    <Card style={{ textAlign:"center", padding:"48px 16px" }}>
+      <div style={{ fontSize:34, marginBottom:10 }}>📅</div>
+      <div style={{ fontSize:15, fontWeight:700, marginBottom:6 }}>No timetable yet</div>
+      <div style={{ fontSize:13, color:C.textMid }}>Your class timetable will appear here once your school publishes it.</div>
+    </Card>
+  );
+  return (
+    <Card style={{ padding:0, overflowX:"auto" }}>
+      <table style={{ width:"100%", borderCollapse:"collapse", minWidth:680 }}>
+        <thead>
+          <tr style={{ background:C.navy }}>
+            <th style={{ padding:"10px 12px", color:"#C8D8E8", fontSize:10, fontWeight:700, textTransform:"uppercase", width:104, textAlign:"left" }}>Time</th>
+            {DAYS.map(d => <th key={d} style={{ padding:"10px 12px", color:"#C8D8E8", fontSize:12, fontWeight:600 }}>{d}</th>)}
+          </tr>
+        </thead>
+        <tbody>
+          {PERIOD_TEMPLATE.map((p, pi) => {
+            const brk = !!p.brk;
+            return (
+              <tr key={pi} style={{ borderBottom:`1px solid ${C.border}`, background:brk?"#F8FAFC":"transparent" }}>
+                <td style={{ padding:"7px 11px", whiteSpace:"nowrap" }}>
+                  <div style={{ fontSize:10.5, fontWeight:700, color:C.textMid }}>{fmtTime(p.start)}–{fmtTime(p.end)}</div>
+                </td>
+                {brk ? (
+                  <td colSpan={DAYS.length} style={{ padding:"6px 10px", textAlign:"center", fontSize:11, color:C.textMid, fontStyle:"italic" }}>{p.brk}</td>
+                ) : DAYS.map((d, di) => {
+                  const c = cell(di, pi);
+                  return (
+                    <td key={d} style={{ padding:"4px 5px" }}>
+                      <div style={{ padding:"8px 7px", borderRadius:7, textAlign:"center", minHeight:30, fontSize:11, fontWeight:600,
+                        color:c?C.text:C.textMuted, background:c?subjTint(c.subject_name):"transparent" }}>{c ? c.subject_name : "—"}</div>
+                    </td>
+                  );
+                })}
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </Card>
+  );
+};
+
+// Published lesson notes for the student's class (read + download attachments).
+const PortalNotes = () => {
+  const [notes, setNotes] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [open, setOpen] = useState(null);
+  useEffect(() => { getMyNotes().then(r => setNotes(arrOf(r))).catch(() => setNotes([])).finally(() => setLoading(false)); }, []);
+  if (loading) return <Card style={{ textAlign:"center", color:C.textMuted, fontSize:13, padding:"44px" }}>Loading notes…</Card>;
+  if (!notes.length) return (
+    <Card style={{ textAlign:"center", padding:"48px 16px" }}>
+      <div style={{ fontSize:34, marginBottom:10 }}>📓</div>
+      <div style={{ fontSize:15, fontWeight:700, marginBottom:6 }}>No notes yet</div>
+      <div style={{ fontSize:13, color:C.textMid }}>Lesson notes shared by your teachers will appear here.</div>
+    </Card>
+  );
+  return (
+    <div style={{ display:"flex", flexDirection:"column", gap:11 }}>
+      {notes.map(n => (
+        <Card key={n.id}>
+          <div style={{ display:"flex", alignItems:"center", gap:8, flexWrap:"wrap" }}>
+            <span style={{ fontSize:14.5, fontWeight:700 }}>{n.title}</span>
+            {n.subject_name && <Badge color="blue">{n.subject_name}</Badge>}
+          </div>
+          <div style={{ fontSize:11, color:C.textMuted, marginTop:4 }}>{n.teacher || "—"} · {(n.created_at||"").slice(0,10)}</div>
+          {n.body && <div style={{ fontSize:13, color:C.textMid, marginTop:10, whiteSpace:"pre-wrap", lineHeight:1.55, maxHeight: open===n.id ? "none" : 120, overflow:"hidden" }}>{n.body}</div>}
+          <div style={{ display:"flex", gap:12, marginTop:11, flexWrap:"wrap", alignItems:"center" }}>
+            {n.body && n.body.length > 220 && <Btn size="sm" variant="ghost" onClick={() => setOpen(open===n.id?null:n.id)}>{open===n.id?"Show less":"Read more"}</Btn>}
+            {n.file_url && <a href={n.file_url} target="_blank" rel="noreferrer" style={{ fontSize:12.5, fontWeight:700, color:C.accentDark, textDecoration:"none" }}>📎 Download attachment</a>}
+          </div>
+        </Card>
+      ))}
+    </div>
+  );
+};
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // STUDENT PORTAL  — exam taking with saved, auto-scored submissions
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -9906,13 +10210,17 @@ const StudentPortal = ({ user, school, onLogout }) => {
         <div className="no-print" style={{ display:"flex", gap:8, marginBottom:18, flexWrap:"wrap" }}>
           {(isParent
              ? [["reportcard","🧾 Report Card"],["profile","👤 Profile"]]
-             : [["exams","📝 My Exams"],["results","📊 My Results"],["assignments","📚 Assignments"],["reportcard","🧾 Report Card"],["profile","👤 Profile"]]
+             : [["exams","📝 My Exams"],["results","📊 My Results"],["assignments","📚 Assignments"],["timetable","📅 Timetable"],["notes","📓 Notes"],["reportcard","🧾 Report Card"],["profile","👤 Profile"]]
            ).map(([id,l]) => (
             <button key={id} onClick={() => { setTab(id); setReviewing(null); }} style={{ padding:"8px 16px", borderRadius:9, border:`1px solid ${tab===id?C.accent:C.border}`, background:tab===id?C.accentLight:C.surface, color:tab===id?C.accentDark:C.textMid, fontSize:13, fontWeight:600, cursor:"pointer" }}>{l}</button>
           ))}
         </div>
 
         {tab==="reportcard" && <PortalReportCard user={user} school={school}/>}
+
+        {tab==="timetable" && <PortalTimetable/>}
+
+        {tab==="notes" && <PortalNotes/>}
 
         {tab==="profile" && <PortalProfile user={user}/>}
 
@@ -10149,6 +10457,7 @@ export default function App() {
     attendance:  <Attendance/>,
     grades:      <Grades/>,
     timetable:   <Timetable/>,
+    "lesson-notes": <LessonNotes/>,
     cbt:         <CBTExams   onNav={go} onOpenExam={openExam} onOpenResults={openResults}/>,
     "cbt-create":<CBTCreate  onNav={go}/>,
     "cbt-take":  <CBTTake    onNav={go} examId={examId} onOpenExam={openExam}/>,

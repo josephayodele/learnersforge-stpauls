@@ -279,6 +279,19 @@ try {
     } elseif ($path === '/api/v1/timetable' && $method === 'POST') {
         TimetableController::save(authGuard());
 
+    // ── Lesson notes (teacher/admin author; students read via /my/notes) ────────
+    } elseif ($path === '/api/v1/lesson-notes' && !$id && $method === 'GET') {
+        LessonNotesController::index(authGuard());
+
+    } elseif ($path === '/api/v1/lesson-notes' && !$id && $method === 'POST') {
+        LessonNotesController::store(authGuard());
+
+    } elseif ($path === '/api/v1/lesson-notes' && $id && ($method === 'PUT' || $method === 'PATCH')) {
+        LessonNotesController::update(authGuard(), $id);
+
+    } elseif ($path === '/api/v1/lesson-notes' && $id && $method === 'DELETE') {
+        LessonNotesController::destroy(authGuard(), $id);
+
     // ── Exams / CBT ───────────────────────────────────────────────────────────
     } elseif ($path === '/api/v1/exams' && !$id && $method === 'GET') {
         ExamController::index(authGuard());
@@ -359,6 +372,9 @@ try {
 
     } elseif ($path === '/api/v1/my/notices' && $method === 'GET') {
         StudentPortalController::myNotices(authGuard());
+
+    } elseif ($path === '/api/v1/my/notes' && $method === 'GET') {
+        StudentPortalController::myNotes(authGuard());
 
     } elseif ($path === '/api/v1/my/report-card' && $method === 'GET') {
         StudentPortalController::myReportCard(authGuard());
